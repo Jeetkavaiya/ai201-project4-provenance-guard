@@ -1,0 +1,368 @@
+# Provenance Guard — Planning Document
+
+## Architecture Narrative
+
+A piece of text enters via `POST /submit` with a `creator_id` and `text` field.
+
+It passes through two independent detection signals:
+
+1. **LLM Signal (Groq):** Semantically scores whether the text reads as AI-generated (0–1).
+2. **Stylometric Signal (Pure Python):** Measures statistical writing patterns (0–1).
+
+The **Confidence Scorer** combines both signals into a single weighted score. A **Label Generator** maps the score to one of three transparency labels. Every decision is stored in a **SQLite Audit Log**. The API response returns `content_id`, `attribution`, `confidence`, and `label`.
+
+For appeals, `POST /appeal` accepts a `content_id` and `creator_reasoning`, updates the entry status to `"under_review"`, appends the reasoning to the audit log, and returns a confirmation response.
+
+---
+
+# Architecture
+
+## Submission Flow
+
+```text
+POST /submit
+      │
+      ├──► [Signal 1: Groq LLM]
+      │        │
+      │        └──► llm_score (0.0–1.0)
+      │             Semantic AI assessment
+      │
+      ├──► [Signal 2: Stylometric Analysis]
+      │        │
+      │        └──► style_score (0.0–1.0)
+      │             Sentence variance
+      │             Type-Token Ratio
+      │             Punctuation density
+      │
+      ▼
+[Confidence Scorer]
+      │
+      └──► confidence =
+           (0.6 × llm_score) +
+           (0.4 × style_score)
+      │
+      ▼
+[Label Generator]
+      │
+      ├── confidence ≥ 0.75
+      │      → "likely_ai"
+      │
+      ├── confidence ≤ 0.35
+      │      → "likely_human"
+      │
+      └── otherwise
+             → "uncertain"
+      │
+      ▼
+[SQLite Audit Log]
+      │
+      ├── content_id
+      ├── creator_id
+      ├── timestamp
+      ├── llm_score
+      ├── style_score
+      ├── confidence
+      ├── attribution
+      └── status
+      │
+      ▼
+JSON Response
+content_id
+attribution
+confidence
+label
+```
+
+## Appeal Flow
+
+```text
+POST /appeal
+      │
+      ├── content_id
+      └── creator_reasoning
+              │
+              ▼
+      [SQLite Audit Log]
+              │
+              ├── Update status
+              │       classified
+              │            ↓
+              │     under_review
+              │
+              ├── Store appeal_reasoning
+              └── Store appeal_timestamp
+              │
+              ▼
+      JSON Response
+      confirmation
+      updated status
+```
+
+---
+
+# Detection Signals
+
+## Signal 1 — Groq LLM (llama-3.3-70b-versatile)
+
+### Measures
+
+Semantic and stylistic coherence to estimate whether the text appears AI-generated.
+
+### Output
+
+A float between **0.0 and 1.0**.
+
+* **1.0** → Strong AI likelihood
+* **0.0** → Strong human likelihood
+
+The score is parsed from a structured LLM response.
+
+### Blind Spot
+
+* Human-edited AI text
+* Highly formal human writing such as academic abstracts
+
+---
+
+## Signal 2 — Stylometric Heuristics (Pure Python)
+
+### Measures
+
+Three statistical writing features:
+
+* Sentence length variance
+* Type-Token Ratio (TTR)
+* Punctuation density
+
+### Output
+
+Float between **0.0 and 1.0**
+
+Higher values indicate a greater likelihood of AI-generated text due to lower variation and vocabulary diversity.
+
+### Blind Spot
+
+* Academic/legal writing
+* Very short submissions (<50 words)
+
+---
+
+## Combining Signals
+
+```text
+confidence =
+(0.6 × llm_score) +
+(0.4 × style_score)
+```
+
+The LLM receives a higher weight because semantic reasoning is more difficult to imitate through simple edits. Stylometric analysis acts as structural evidence.
+
+---
+
+# Uncertainty Representation
+
+| Confidence Score | Attribution    | Meaning                       |
+| ---------------- | -------------- | ----------------------------- |
+| ≥ 0.75           | `likely_ai`    | High-confidence AI-generated  |
+| 0.36–0.74        | `uncertain`    | Mixed evidence                |
+| ≤ 0.35           | `likely_human` | High-confidence human-written |
+
+Examples:
+
+* **0.95** → Both signals strongly indicate AI-generated content.
+* **0.60** → Signals disagree or remain borderline, producing an **uncertain** label.
+* A false positive is considered more harmful than a false negative, so the uncertainty band is intentionally wide.
+
+---
+
+# Transparency Label Design
+
+### High-confidence AI (confidence ≥ 0.75)
+
+```
+⚠️ Likely AI-Generated
+
+Our system found strong signals that this content may have been produced by an AI writing tool.
+
+Confidence: {score}%
+
+If you believe this classification is incorrect, you may submit an appeal.
+```
+
+---
+
+### High-confidence Human (confidence ≤ 0.35)
+
+```
+✅ Likely Human-Written
+
+Our system found strong signals that this content was written by a person.
+
+Confidence: {score}% human
+
+Attribution looks good.
+```
+
+---
+
+### Uncertain (confidence 0.36–0.74)
+
+```
+🔍 Attribution Unclear
+
+Our system could not confidently determine whether this content was written by a human or generated by AI.
+
+Confidence: {score}%
+
+The author's attribution is not disputed, but detection signals were mixed.
+
+If you believe this classification is incorrect, you may submit an appeal.
+```
+
+---
+
+# Appeals Workflow
+
+### Who can appeal
+
+Any creator with a valid `creator_id` and `content_id`.
+
+### Required Information
+
+* `content_id`
+* `creator_reasoning`
+
+Example:
+
+> "I am a non-native English speaker and naturally write in a formal style."
+
+### System Actions
+
+1. Look up the submission in the audit log.
+2. Update status from `classified` to `under_review`.
+3. Save:
+
+   * `appeal_reasoning`
+   * `appeal_timestamp`
+4. Return a confirmation response.
+
+### Human Reviewer View
+
+Using `GET /log`, reviewers can access:
+
+* Original text
+* LLM score
+* Stylometric score
+* Final confidence
+* Attribution
+* Appeal reasoning
+* Current review status
+
+Automated reclassification is **not implemented**; appeals are reviewed manually.
+
+---
+
+# Anticipated Edge Cases
+
+### 1. Formal Human Writing
+
+Academic papers or legal documents often have low sentence variance and low vocabulary diversity, potentially increasing the stylometric score. The LLM may compensate, but such submissions may still fall into the **uncertain** category.
+
+---
+
+### 2. Very Short Submissions
+
+Texts shorter than approximately 50 words provide insufficient statistical information for stylometric analysis. The system relies primarily on the LLM signal, reducing confidence. A minimum-length warning should be returned.
+
+---
+
+### 3. Lightly Edited AI Content
+
+Partially rewritten AI-generated text may reduce the LLM score while retaining stylometric patterns. The resulting confidence will likely fall into the **uncertain** range.
+
+---
+
+### 4. Non-English Text
+
+Both detection methods are designed for English. Other languages may produce unreliable confidence scores. This limitation should be documented in the project README.
+
+---
+
+# AI Tool Plan
+
+## M3 — Submission Endpoint + First Signal
+
+### Provide
+
+* Detection Signals (Signal 1)
+* Architecture diagram
+
+### Request
+
+Generate:
+
+* Flask application skeleton
+* `POST /submit` endpoint
+* Groq LLM scoring function returning a float between 0 and 1
+
+### Verification
+
+Test three different inputs before integrating with the API. Confirm the function returns a numeric float rather than a string or dictionary.
+
+---
+
+## M4 — Second Signal + Confidence Scoring
+
+### Provide
+
+* Detection Signals (Signal 2)
+* Uncertainty Representation
+* Architecture diagram
+
+### Request
+
+Generate:
+
+* Stylometric scoring function using:
+
+  * Sentence length variance
+  * Type-Token Ratio
+  * Punctuation density
+* Confidence scoring function
+
+### Verification
+
+Run four test inputs:
+
+* Clearly AI-generated
+* Clearly human-written
+* Two borderline cases
+
+Print both signal scores independently before computing the final confidence.
+
+---
+
+## M5 — Production Layer
+
+### Provide
+
+* Transparency Label Design
+* Appeals Workflow
+* Architecture diagram
+
+### Request
+
+Generate:
+
+* Label generation function
+* `POST /appeal` endpoint
+* `GET /log` endpoint
+
+### Verification
+
+* Test all three confidence ranges.
+* Submit a valid appeal.
+* Confirm the audit log updates:
+
+  * `status = "under_review"`
+  * `appeal_reasoning` stored correctly.

@@ -180,7 +180,7 @@ def compute_confidence(llm_score, style_score):
     return round((0.7 * llm_score) + (0.3 * style_score), 4)
 
 def get_attribution(confidence):
-    if confidence >= 0.75:
+    if confidence >= 0.70:
         return "likely_ai"
     elif confidence <= 0.35:
         return "likely_human"
